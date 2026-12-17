@@ -22,3 +22,23 @@ jobs:
       - run: uv sync --locked --python ${{ matrix.python }}
       - run: uv run --no-sync ruff check
       - run: uv run --no-sync pytest -q
+
+  # Optional: after the tests pass on main, start the cbs-canvas.yml workflow of a
+  # repository that installs this package. Does nothing unless both secrets are set.
+  # Pull requests never reach this job.
+  notify:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      GH_TOKEN: ${{ secrets.DOWNSTREAM_TOKEN }}
+      DOWNSTREAM: ${{ secrets.DOWNSTREAM_REPO }}
+    steps:
+      - run: |
+          if [ -z "$GH_TOKEN" ] || [ -z "$DOWNSTREAM" ]; then
+            echo "Nothing to notify."; exit 0
+          fi
+          gh workflow run cbs-canvas.yml --repo "$DOWNSTREAM" >/dev/null 2>&1 \
+            || { echo "Could not start the downstream workflow."; exit 1; }
