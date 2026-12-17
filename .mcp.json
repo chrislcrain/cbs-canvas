@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "cbs-canvas": {
+      "command": "uv",
+      "args": [
+        "run",
+        "cbs-canvas"
+      ]
+    }
+  }
+}
