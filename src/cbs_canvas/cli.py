@@ -17,6 +17,7 @@ from typing import Any
 from . import bulk
 from . import formatting as fmt
 from .client import CanvasClient, CanvasConfig, CanvasError
+from .scope import CourseScope
 
 
 def _parse_params(pairs: list[str]) -> dict[str, Any]:
@@ -43,7 +44,8 @@ def _parse_params(pairs: list[str]) -> dict[str, Any]:
 
 
 async def _run(args: argparse.Namespace) -> Any:
-    client = CanvasClient(CanvasConfig.from_env())
+    config = CanvasConfig.from_env()
+    client = CanvasClient(config, scope=CourseScope.from_env())
     try:
         if args.command == "get":
             params = _parse_params(args.param)

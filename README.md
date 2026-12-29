@@ -79,6 +79,7 @@ You should see your courses.
 | `CANVAS_API_TOKEN` | Your token. Required. |
 | `CANVAS_BASE_URL` | Another school's Canvas, such as `https://canvas.school.edu`. Defaults to CourseWorks. |
 | `CANVAS_DOWNLOAD_DIR` | A folder Claude may save course files in. Without it, Claude can read files but not save them. |
+| `CANVAS_EXCLUDE_COURSES` | Words, separated by commas. A course whose name or code contains one is left out everywhere. See [Leaving courses out](#leaving-courses-out). |
 
 ## Host it
 
@@ -98,12 +99,42 @@ Install it from an exact commit, so what you run changes only when you choose:
 dependencies = ["cbs-canvas @ https://github.com/chrislcrain/cbs-canvas/archive/<commit>.tar.gz"]
 ```
 
+A program can skip MCP and call the same functions the tools call:
+
+```python
+from cbs_canvas import Canvas, CanvasConfig, CourseScope
+
+canvas = Canvas(CanvasConfig(token=canvas_token), scope=CourseScope(["placement"]))
+due = await canvas.due_soon(days=14)
+```
+
+`Canvas` (in `cbs_canvas.api`) has one method per tool, and each tool is a thin wrapper
+over it. For raw, untrimmed Canvas objects use `CanvasClient` with the same `scope`.
+
 **The gateway must sign callers in. This package does not.** Anyone who can reach a
 mounted server can read everything its token can, including your grades.
 
 Leave out `downloads` when hosting, so there is no tool that writes to disk. To count
 or log requests to Canvas, pass `transport`, a function that returns an `httpx`
 transport for `"canvas"` or `"canvas_files"`.
+
+## Leaving courses out
+
+Canvas enrolls people in sites that are not their courses, such as placement exams and
+orientation pages, and their assignments show up in everything that spans courses.
+`CANVAS_EXCLUDE_COURSES=placement,orientation` (or `scope=CourseScope([...])` when
+hosting) leaves out every course whose name or code contains one of those words, in
+any case:
+
+- the course is missing from `list_courses`, and from `due_soon`, `grades_summary`,
+  `find_assignments`, `list_todo` and `course_todo`;
+- a request that names it by id is refused, including through `canvas_get`;
+- rows that belong to it are dropped from other lists, such as planner items and
+  calendar events.
+
+The check is in the HTTP client, so it also covers a program that imports the package.
+Its one gap: a file opened by bare id is not tied to a course, so `get_file 12345`
+still works if you already know the id.
 
 ## Tools
 

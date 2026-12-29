@@ -12,6 +12,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
+from .scope import ENV as SCOPE_ENV
+from .scope import CourseScope
+
 DEFAULT_BASE_URL = "https://courseworks2.columbia.edu"
 API_PREFIX = "/api/v1"
 
@@ -24,6 +27,11 @@ _LINK_NEXT = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 # Canvas's own download endpoint; the browser-style URL users paste looks like this.
 _FILE_PATH = re.compile(r"/?(?:(?:courses|groups|users)/\d+/)?files/(\d+)(?:/download)?/?")
 _VERIFIER = re.compile(r"[A-Za-z0-9_-]+")
+# Where a request names a course: in its path, or as a "course_<id>" context code.
+_COURSE_IN_PATH = re.compile(r"(?:^|/)courses/(\d+)(?=/|$)")
+_COURSE_CODE = re.compile(r"^course_(\d+)$")
+# Lists whose rows are courses themselves, so a row's own id is the course id.
+_COURSE_LIST = re.compile(r"^/(?:users/[^/]+/(?:favorites/)?)?courses/?$")
 
 # GET endpoints that answer with a link that signs someone in, rather than with data.
 _SIGN_IN_PATHS = ("session_token", "sessionless_launch")
@@ -40,7 +48,7 @@ class CanvasAuthError(CanvasError):
     """The token is missing, expired, or lacks the needed scope."""
 
 
-ENV_KEYS = ("CANVAS_API_TOKEN", "CANVAS_BASE_URL", "CANVAS_DOWNLOAD_DIR")
+ENV_KEYS = ("CANVAS_API_TOKEN", "CANVAS_BASE_URL", "CANVAS_DOWNLOAD_DIR", SCOPE_ENV)
 
 
 def load_env_file(root: Path | None = None) -> None:
@@ -141,13 +149,52 @@ def _flatten_params(params: dict[str, Any] | None) -> list[tuple[str, str]]:
     return out
 
 
+def _course_ids_named(path: str, params: dict[str, Any] | None) -> set[int]:
+    """Every course id a request names, in its path, its query or its parameters."""
+    parts = urlsplit(path)
+    decoded = unquote(parts.path)
+    found = {int(m) for m in _COURSE_IN_PATH.findall(decoded)}
+    values: list[Any] = [v for vs in parse_qs(parts.query).values() for v in vs]
+    for value in (params or {}).values():
+        values.extend(value if isinstance(value, (list, tuple)) else [value])
+    for value in values:
+        if match := _COURSE_CODE.match(str(value).strip()):
+            found.add(int(match.group(1)))
+    return found
+
+
+def _row_course_id(row: Any, *, is_course: bool) -> int | None:
+    """The course a row of a list belongs to, when it says."""
+    if not isinstance(row, dict):
+        return None
+    if is_course:
+        return row.get("id") if isinstance(row.get("id"), int) else None
+    if isinstance(row.get("course_id"), int):
+        return row["course_id"]
+    if match := _COURSE_CODE.match(str(row.get("context_code") or "")):
+        return int(match.group(1))
+    if str(row.get("context_type") or "").lower() == "course" and isinstance(
+        row.get("context_id"), int
+    ):
+        return row["context_id"]
+    return None
+
+
 class CanvasClient:
-    """Issues GET requests only. There is no write path in this class by design."""
+    """Issues GET requests only. There is no write path in this class by design.
+
+    With a ``scope``, excluded courses cannot be read: a request that names one is
+    refused, and rows that belong to one are dropped from every other list.
+    """
 
     def __init__(
-        self, config: CanvasConfig, transport: httpx.AsyncBaseTransport | None = None
+        self,
+        config: CanvasConfig,
+        transport: httpx.AsyncBaseTransport | None = None,
+        scope: CourseScope | None = None,
     ) -> None:
         self._config = config
+        self._scope = scope
         self._client = httpx.AsyncClient(
             transport=transport,
             timeout=httpx.Timeout(30.0, connect=10.0),
@@ -169,10 +216,39 @@ class CanvasClient:
     def _url(self, path: str) -> str:
         return f"{self._config.base_url}{API_PREFIX}{_validate_path(path)}"
 
+    async def excluded_course_ids(self) -> frozenset[int]:
+        """Ids of the courses this client's scope leaves out (empty without a scope)."""
+        if not self._scope:
+            return frozenset()
+        return await self._scope.excluded_ids(self._every_course)
+
+    async def _every_course(self) -> list[Any]:
+        """The raw course list, read without the scope, to learn what it excludes."""
+        found = await self._collect(
+            self._url("/courses"), [("per_page", str(MAX_PER_PAGE))], None, DEFAULT_MAX_PAGES
+        )
+        return found if isinstance(found, list) else []
+
+    async def _refuse_excluded(self, path: str, params: dict[str, Any] | None) -> frozenset[int]:
+        excluded = await self.excluded_course_ids()
+        if named := sorted(excluded & _course_ids_named(path, params)):
+            raise CanvasError(f"Course {named[0]} is excluded on this installation ({SCOPE_ENV}).")
+        return excluded
+
+    @staticmethod
+    def _visible(payload: Any, path: str, excluded: frozenset[int]) -> Any:
+        """Drop the rows of a list that belong to an excluded course."""
+        if not excluded or not isinstance(payload, list):
+            return payload
+        is_course = bool(_COURSE_LIST.match(urlsplit(path).path.rstrip("/") or "/"))
+        return [r for r in payload if _row_course_id(r, is_course=is_course) not in excluded]
+
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         """Fetch a single resource or one page of a collection."""
-        response = await self._request(self._url(path), _flatten_params(params))
-        return response.json()
+        url = self._url(path)
+        excluded = await self._refuse_excluded(path, params)
+        response = await self._request(url, _flatten_params(params))
+        return self._visible(response.json(), path, excluded)
 
     async def paginate(
         self,
@@ -190,9 +266,18 @@ class CanvasClient:
         """
         merged = dict(params or {})
         merged.setdefault("per_page", min(limit or MAX_PER_PAGE, MAX_PER_PAGE))
+        url = self._url(path)
+        excluded = await self._refuse_excluded(path, params)
+        found = await self._collect(url, _flatten_params(merged), limit, max_pages)
+        return self._visible(found, path, excluded)
 
-        url: str | None = self._url(path)
-        query: list[tuple[str, str]] | None = _flatten_params(merged)
+    async def _collect(
+        self,
+        url: str | None,
+        query: list[tuple[str, str]] | None,
+        limit: int | None,
+        max_pages: int,
+    ) -> Any:
         items: list[Any] = []
 
         for _ in range(max_pages):
@@ -246,6 +331,7 @@ class CanvasClient:
         cross-host hop, so the token still never reaches the CDN.
         """
         url = self.download_url(ref)
+        await self._refuse_excluded(urlsplit(str(ref).strip()).path, None)
         try:
             async with self._client.stream(
                 "GET", url, headers={"Accept": "*/*"}, follow_redirects=True
