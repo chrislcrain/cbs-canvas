@@ -93,10 +93,11 @@ server = build_server(CanvasConfig(token=canvas_token), name="cbs")
 app = server.http_app(path="/")
 ```
 
-Install it from an exact commit, so what you run changes only when you choose:
+Install it with the `mcp` extra, from an exact commit, so what you run changes only
+when you choose:
 
 ```toml
-dependencies = ["cbs-canvas @ https://github.com/chrislcrain/cbs-canvas/archive/<commit>.tar.gz"]
+dependencies = ["cbs-canvas[mcp] @ https://github.com/chrislcrain/cbs-canvas/archive/<commit>.tar.gz"]
 ```
 
 A program can skip MCP and call the same functions the tools call:
@@ -110,6 +111,10 @@ due = await canvas.due_soon(days=14)
 
 `Canvas` (in `cbs_canvas.api`) has one method per tool, and each tool is a thin wrapper
 over it. For raw, untrimmed Canvas objects use `CanvasClient` with the same `scope`.
+
+Without an extra the package needs only `httpx`, which is enough for the client, the
+scope and every method that does not open a file. Add `cbs-canvas[files]` for
+`read_file` and `file_pages`. A checkout of this repo installs everything.
 
 **The gateway must sign callers in. This package does not.** Anyone who can reach a
 mounted server can read everything its token can, including your grades.
