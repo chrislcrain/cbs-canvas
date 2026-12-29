@@ -7,7 +7,6 @@ its own sign-in. Nothing here authenticates callers.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 from collections.abc import Callable
 from pathlib import Path
@@ -18,11 +17,10 @@ from fastmcp import FastMCP
 from fastmcp.utilities.types import Image
 from mcp.types import BlobResourceContents, EmbeddedResource
 
-from . import bulk
 from . import files as filelib
-from . import formatting as fmt
-from . import references as ref
-from .client import CanvasClient, CanvasConfig, CanvasError
+from .api import BadArgument, Canvas, NotRenderable
+from .client import MAX_FILE_BYTES, CanvasConfig, CanvasError
+from .scope import CourseScope
 
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": True}
 
@@ -32,50 +30,20 @@ def build_server(
     *,
     name: str = "cbs-canvas",
     downloads: Path | None = None,
+    scope: CourseScope | None = None,
     transport: Callable[[str], httpx.AsyncBaseTransport] | None = None,
 ) -> FastMCP:
     """Build the server.
 
     ``downloads`` adds a ``save_file`` tool that can write inside that folder. Leave it
     out when hosting: the caller cannot see the host's disk. ``transport`` is called with
-    "canvas" or "canvas_files" for each HTTP client, for metrics or tests.
+    "canvas" or "canvas_files" for each HTTP client, for metrics or tests. ``scope``
+    leaves courses out of every tool (see ``scope.CourseScope``).
+
+    Each tool is a thin wrapper over ``api.Canvas``, which other programs can call
+    directly.
     """
-
-    def _transport(upstream: str) -> httpx.AsyncBaseTransport | None:
-        return transport(upstream) if transport else None
-
-    def _client() -> CanvasClient:
-        # One client per call: a pooled one held open across an idle server is a leak.
-        return CanvasClient(config, transport=_transport("canvas"))
-
-    async def _get(path: str, params: dict[str, Any] | None = None) -> Any:
-        client = _client()
-        try:
-            return await client.get(path, params)
-        finally:
-            await client.aclose()
-
-    async def _paginate(
-        path: str, params: dict[str, Any] | None = None, limit: int | None = None
-    ) -> list[Any]:
-        client = _client()
-        try:
-            return await client.paginate(path, params, limit=limit)
-        finally:
-            await client.aclose()
-
-    async def _courses(include_grades: bool = False) -> list[dict[str, Any]]:
-        include = ["term", "teachers"] + (["total_scores"] if include_grades else [])
-        raw = await _paginate(
-            "/courses",
-            {
-                "include": include,
-                "enrollment_type": "student",
-                "enrollment_state": "active",
-            },
-            limit=100,
-        )
-        return [fmt.course(c) for c in raw if isinstance(c, dict)]
+    canvas = Canvas(config, scope=scope, transport=transport)
 
     mcp = FastMCP(
         name,
@@ -102,7 +70,7 @@ def build_server(
         Args:
             include_grades: Include your current score/grade per course.
         """
-        return await _courses(include_grades=include_grades)
+        return await canvas.courses(include_grades=include_grades)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_course(course_id: int) -> dict:
@@ -111,13 +79,7 @@ def build_server(
         Args:
             course_id: Canvas course id, from list_courses.
         """
-        raw = await _get(
-            f"/courses/{course_id}", {"include": ["term", "teachers", "syllabus_body"]}
-        )
-        out = fmt.course(raw)
-        if syllabus := fmt.html_to_text(raw.get("syllabus_body"), limit=6000):
-            out["syllabus"] = syllabus
-        return out
+        return await canvas.course(course_id)
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_assignments(
@@ -130,14 +92,10 @@ def build_server(
             bucket: Optional filter — upcoming, unsubmitted, past, overdue, undated, future.
             limit: Max assignments to return.
         """
-        params: dict[str, Any] = {"include": ["submission"], "order_by": "due_at"}
-        if bucket:
-            allowed = {"upcoming", "unsubmitted", "past", "overdue", "undated", "future"}
-            if bucket not in allowed:
-                return [{"error": f"bucket must be one of {sorted(allowed)}, got {bucket!r}"}]
-            params["bucket"] = bucket
-        raw = await _paginate(f"/courses/{course_id}/assignments", params, limit=limit)
-        return [fmt.assignment(a) for a in raw if isinstance(a, dict)]
+        try:
+            return await canvas.assignments(course_id, bucket=bucket, limit=limit)
+        except BadArgument as exc:
+            return [{"error": str(exc)}]
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_assignment(course_id: int, assignment_id: int) -> dict:
@@ -147,10 +105,7 @@ def build_server(
             course_id: Canvas course id.
             assignment_id: Canvas assignment id.
         """
-        raw = await _get(
-            f"/courses/{course_id}/assignments/{assignment_id}", {"include": ["submission"]}
-        )
-        return fmt.assignment(raw)
+        return await canvas.assignment(course_id, assignment_id)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_my_submission(course_id: int, assignment_id: int) -> dict:
@@ -160,15 +115,7 @@ def build_server(
             course_id: Canvas course id.
             assignment_id: Canvas assignment id.
         """
-        raw = await _get(
-            f"/courses/{course_id}/assignments/{assignment_id}/submissions/self",
-            {"include": ["submission_comments", "rubric_assessment", "assignment"]},
-        )
-        out = fmt.submission(raw)
-        if assignment := raw.get("assignment"):
-            out["assignment_name"] = assignment.get("name")
-            out["points_possible"] = assignment.get("points_possible")
-        return out
+        return await canvas.my_submission(course_id, assignment_id)
 
     @mcp.tool(annotations=READ_ONLY)
     async def due_soon(days: int = 14, include_submitted: bool = False) -> list[dict]:
@@ -181,61 +128,12 @@ def build_server(
             days: How far ahead to look.
             include_submitted: Include work already submitted or graded.
         """
-        start, end = bulk.window(days)
-        courses = await _courses()
-
-        async def fetch(course: dict[str, Any]):
-            raw = await _paginate(
-                f"/courses/{course['id']}/assignments",
-                {"include": ["submission"], "order_by": "due_at"},
-                limit=100,
-            )
-            return course, [fmt.assignment(a) for a in raw if isinstance(a, dict)]
-
-        rows: list[dict[str, Any]] = []
-        for result in await bulk.fan_out(courses, fetch):
-            if result is None:
-                continue
-            course, assignments = result
-            for assignment in assignments:
-                if not bulk.due_between(assignment, start, end):
-                    continue
-                if not include_submitted and bulk.is_submitted(assignment):
-                    continue
-                rows.append(bulk.due_row(course, assignment))
-        return sorted(rows, key=lambda r: r["due_at"])
+        return await canvas.due_soon(days=days, include_submitted=include_submitted)
 
     @mcp.tool(annotations=READ_ONLY)
     async def grades_summary() -> list[dict]:
         """Your current grade in every active course, with course names joined on."""
-        courses, enrollments = await asyncio.gather(
-            _courses(),
-            _paginate(
-                "/users/self/enrollments",
-                {"state": ["active"], "type": ["StudentEnrollment"]},
-                limit=100,
-            ),
-        )
-        names = {c["id"]: c.get("course_code") or c.get("name") for c in courses}
-        rows = []
-        for enrollment in enrollments:
-            if not isinstance(enrollment, dict):
-                continue
-            grades = enrollment.get("grades") or {}
-            score, grade = grades.get("current_score"), grades.get("current_grade")
-            # Before a term starts every enrollment has an empty grades block; a
-            # row of nulls is worse than no row.
-            if score is None and grade is None:
-                continue
-            rows.append(
-                {
-                    "course": names.get(enrollment.get("course_id"), enrollment.get("course_id")),
-                    "course_id": enrollment.get("course_id"),
-                    "score": score,
-                    "grade": grade,
-                }
-            )
-        return rows
+        return await canvas.grades_summary()
 
     @mcp.tool(annotations=READ_ONLY)
     async def find_assignments(query: str, limit: int = 25) -> list[dict]:
@@ -245,26 +143,7 @@ def build_server(
             query: Case-insensitive substring to match.
             limit: Max matches to return.
         """
-        needle = query.strip().lower()
-        courses = await _courses()
-
-        async def fetch(course: dict[str, Any]):
-            raw = await _paginate(
-                f"/courses/{course['id']}/assignments",
-                {"include": ["submission"], "search_term": query},
-                limit=100,
-            )
-            return course, [fmt.assignment(a) for a in raw if isinstance(a, dict)]
-
-        rows: list[dict[str, Any]] = []
-        for result in await bulk.fan_out(courses, fetch):
-            if result is None:
-                continue
-            course, assignments = result
-            for assignment in assignments:
-                if needle in (assignment.get("name") or "").lower():
-                    rows.append(bulk.due_row(course, assignment))
-        return rows[:limit]
+        return await canvas.find_assignments(query, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_announcements(course_ids: list[int], limit: int = 25) -> list[dict]:
@@ -274,11 +153,10 @@ def build_server(
             course_ids: Course ids to fetch announcements for (Canvas requires at least one).
             limit: Max announcements to return.
         """
-        if not course_ids:
-            return [{"error": "course_ids must contain at least one course id"}]
-        params = {"context_codes": [f"course_{cid}" for cid in course_ids]}
-        raw = await _paginate("/announcements", params, limit=limit)
-        return [fmt.announcement(a) for a in raw if isinstance(a, dict)]
+        try:
+            return await canvas.announcements(course_ids, limit=limit)
+        except BadArgument as exc:
+            return [{"error": str(exc)}]
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_modules(course_id: int, include_items: bool = True) -> list[dict]:
@@ -288,9 +166,7 @@ def build_server(
             course_id: Canvas course id.
             include_items: Include each module's items.
         """
-        params = {"include": ["items"]} if include_items else None
-        raw = await _paginate(f"/courses/{course_id}/modules", params, limit=100)
-        return [fmt.module(m) for m in raw if isinstance(m, dict)]
+        return await canvas.modules(course_id, include_items=include_items)
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_files(
@@ -306,17 +182,12 @@ def build_server(
             search_term: Partial filename match (at least 3 characters).
             limit: Max files to return.
         """
-        params: dict[str, Any] = {"sort": "updated_at", "order": "desc"}
-        if search_term:
-            params["search_term"] = search_term
-        raw = await _paginate(f"/courses/{course_id}/files", params, limit=limit)
-        return [fmt.file_entry(f) for f in raw if isinstance(f, dict)]
+        return await canvas.files(course_id, search_term=search_term, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY)
     async def list_todo() -> list[dict]:
         """List your Canvas to-do items — assignments still needing submission."""
-        raw = await _paginate("/users/self/todo", limit=100)
-        return [fmt.todo_item(t) for t in raw if isinstance(t, dict)]
+        return await canvas.todo()
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_file(file: str, max_chars: int = filelib.DEFAULT_MAX_CHARS) -> dict:
@@ -343,25 +214,7 @@ def build_server(
             max_chars: Cap on the amount of text returned.
         """
         try:
-            file_id = filelib.parse_file_ref(file)
-            meta = await _get(f"/files/{file_id}")
-            # Mint a fresh pre-signed link rather than trusting a pasted verifier.
-            link = await _get(f"/files/{file_id}/public_url")
-            url = link.get("public_url") if isinstance(link, dict) else None
-            if not url:
-                return {"error": f"Canvas returned no download URL for file {file_id}."}
-            data = await filelib.download_unauthenticated(
-                url, transport=_transport("canvas_files")
-            )
-            fetched = filelib.extract_text(
-                data,
-                meta.get("content-type") or meta.get("content_type") or "",
-                meta.get("display_name") or meta.get("filename") or f"file-{file_id}",
-                max_chars=max_chars,
-            )
-            out = fetched.as_dict()
-            out["file_id"] = file_id
-            return out
+            return await canvas.read_file(file, max_chars=max_chars)
         except (filelib.FileError, CanvasError) as exc:
             return {"error": str(exc)}
 
@@ -389,13 +242,10 @@ def build_server(
                 https://courseworks2.columbia.edu/files/<id>/download?download_frd=1
                 &verifier=... -- or a bare file id / "/files/<id>" path.
         """
-        client = _client()
         try:
-            fetched = await client.download(url, max_bytes=filelib.MAX_DOWNLOAD_BYTES)
+            fetched = await canvas.download(url, max_bytes=filelib.MAX_DOWNLOAD_BYTES)
         except (filelib.FileError, CanvasError) as exc:
             return [{"error": str(exc)}]
-        finally:
-            await client.aclose()
         name = fetched.filename or filelib.filename_from_url(fetched.url)
         summary = {
             "filename": name,
@@ -424,37 +274,13 @@ def build_server(
                 folder: Optional subfolder of the downloads folder, such as "Astronomy".
                 overwrite: Replace a file that is already there.
             """
-            client = _client()
             try:
-                got = await client.download(file)
+                got = await canvas.download(file, max_bytes=MAX_FILE_BYTES)
                 name = got.filename or filelib.filename_from_url(got.url)
                 saved = filelib.save_download(downloads, folder, name, got.data, overwrite)
             except (filelib.FileError, CanvasError) as exc:
                 return {"error": str(exc)}
-            finally:
-                await client.aclose()
             return {"saved_to": str(saved), "size_bytes": len(got.data)}
-
-    async def _safe_files(course_id: int) -> list[dict]:
-        """Course Files is often hidden from students; a 403 must not sink a briefing."""
-        try:
-            raw = await _paginate(
-                f"/courses/{course_id}/files", {"sort": "updated_at", "order": "desc"}, 200
-            )
-        except CanvasError:
-            return []
-        return [fmt.file_entry(f) for f in raw if isinstance(f, dict)]
-
-    async def _read_file(file_id: int, max_chars: int) -> dict:
-        try:
-            got = await get_file(str(file_id), max_chars=max_chars)
-        except (filelib.FileError, CanvasError) as exc:
-            got = {"error": str(exc)}
-        # get_file surfaces failures as {"error": ...} with no filename; name it so
-        # the caller can still tell the user which file was skipped.
-        if not got.get("filename"):
-            got = {**got, "filename": f"file-{file_id}"}
-        return got
 
     # output_schema=None: this tool returns image content, which the structured
     # (JSON) output path cannot represent.
@@ -476,30 +302,17 @@ def build_server(
             max_pages: How many pages to render.
         """
         try:
-            file_id = filelib.parse_file_ref(file)
-            meta = await _get(f"/files/{file_id}")
-            name = meta.get("display_name") or meta.get("filename") or f"file-{file_id}"
-            ctype = meta.get("content-type") or meta.get("content_type") or ""
-            if not filelib.is_pdf(ctype, name):
-                return [f"{name} is {ctype or 'not a PDF'}; page rendering needs a PDF."]
-            link = await _get(f"/files/{file_id}/public_url")
-            url = link.get("public_url") if isinstance(link, dict) else None
-            if not url:
-                return [f"Canvas returned no download URL for file {file_id}."]
-            data = await filelib.download_unauthenticated(
-                url, transport=_transport("canvas_files")
-            )
-            pages, total = filelib.render_pdf_pages(
-                data, first_page=first_page, max_pages=max_pages
-            )
+            got = await canvas.file_pages(file, first_page=first_page, max_pages=max_pages)
+        except NotRenderable as exc:
+            return [str(exc)]
         except (filelib.FileError, CanvasError) as exc:
             return [f"error: {exc}"]
 
-        last = first_page + len(pages) - 1
-        out: list = [f"{name} — pages {first_page}-{last} of {total}:"]
-        out.extend(Image(data=page, format="jpeg") for page in pages)
-        if last < total:
-            out.append(f"({total - last} more pages; call again with first_page={last + 1}.)")
+        last = first_page + len(got.pages) - 1
+        out: list = [f"{got.filename} — pages {first_page}-{last} of {got.total}:"]
+        out.extend(Image(data=page, format="jpeg") for page in got.pages)
+        if last < got.total:
+            out.append(f"({got.total - last} more pages; call again with first_page={last + 1}.)")
         return out
 
     @mcp.tool(annotations=READ_ONLY)
@@ -527,117 +340,12 @@ def build_server(
             max_depth: How many reference hops to follow (syllabus -> case -> its
                 data sheet, and so on). Capped at 10.
         """
-        courses = await _courses()
-        if course:
-            needle = course.strip().lower()
-            courses = [
-                c
-                for c in courses
-                if needle in (c.get("name") or "").lower()
-                or needle in (c.get("course_code") or "").lower()
-            ]
-            if not courses:
-                return [{"error": f"No active course matching {course!r}."}]
-        # A sweep across every course multiplies file reads, so go shallower.
-        per_course = max_files if course else min(max_files, 2)
-        start, end = bulk.window(days)
-
-        async def brief(entry: dict) -> dict:
-            course_id = entry["id"]
-            detail, raw_assignments, files = await asyncio.gather(
-                _get(f"/courses/{course_id}", {"include": ["syllabus_body"]}),
-                _paginate(
-                    f"/courses/{course_id}/assignments",
-                    {"include": ["submission"], "order_by": "due_at"},
-                    100,
-                ),
-                _safe_files(course_id),
+        try:
+            return await canvas.course_todo(
+                course=course, days=days, max_files=max_files, max_depth=max_depth
             )
-            assignments = [fmt.assignment(a) for a in raw_assignments if isinstance(a, dict)]
-            upcoming = [
-                bulk.due_row(entry, a)
-                for a in assignments
-                if bulk.due_between(a, start, end) and not bulk.is_submitted(a)
-            ]
-
-            syllabus_text = fmt.html_to_text(detail.get("syllabus_body"), limit=8000) or ""
-            wanted: dict[int, str] = {}
-            for fid in ref.file_ids_in_html(detail.get("syllabus_body")):
-                wanted.setdefault(fid, "linked from the syllabus")
-            for raw in raw_assignments:
-                if isinstance(raw, dict):
-                    for fid in ref.file_ids_in_html(raw.get("description")):
-                        wanted.setdefault(fid, f"linked from {raw.get('name')}")
-
-            syllabus_file = next(
-                (f for f in files if ref.looks_like_syllabus(f.get("display_name", ""))), None
-            )
-            seen: set[int] = set()
-            if syllabus_file:
-                seen.add(syllabus_file["id"])
-                got = await _read_file(syllabus_file["id"], 25_000)
-                if got.get("text"):
-                    syllabus_text = (syllabus_text + "\n\n" + got["text"]).strip()
-                    for hit in ref.files_named_in_text(got["text"], files):
-                        wanted.setdefault(hit["id"], "named in the syllabus")
-
-            # Walk the reference graph breadth-first: a case named in the syllabus may
-            # itself point at a data sheet. Each level runs concurrently, bounded by
-            # max_depth hops and a hard read budget.
-            referenced, unreadable = [], []
-            budget = per_course * 2
-            frontier = [(fid, why) for fid, why in wanted.items() if fid not in seen]
-
-            for depth in range(1, max_depth + 1):
-                if not frontier or budget <= 0:
-                    break
-                batch = [(f, w) for f, w in frontier if f not in seen][:budget]
-                if not batch:
-                    break
-                seen.update(f for f, _ in batch)
-                budget -= len(batch)
-                results = await bulk.fan_out(batch, lambda item: _read_file(item[0], 4000))
-
-                next_frontier = []
-                for (fid, why), got in zip(batch, results, strict=False):
-                    if got is None:
-                        continue
-                    if got.get("text"):
-                        if len(referenced) < per_course:
-                            referenced.append(
-                                {**got, "file_id": fid, "why": why, "depth": depth}
-                            )
-                        if depth < max_depth:
-                            for hit in ref.files_named_in_text(got["text"], files):
-                                if hit["id"] not in seen:
-                                    next_frontier.append(
-                                        (hit["id"], f"named in {got.get('filename')}")
-                                    )
-                    else:
-                        unreadable.append(
-                            {
-                                "filename": got.get("filename"),
-                                "why": why,
-                                "reason": got.get("error") or got.get("note") or "no text",
-                            }
-                        )
-                frontier = next_frontier
-
-            out: dict = {
-                "course": entry.get("course_code") or entry.get("name"),
-                "course_id": course_id,
-                "upcoming_assignments": sorted(upcoming, key=lambda r: r["due_at"]),
-            }
-            if syllabus_text:
-                out["syllabus"] = syllabus_text
-            if referenced:
-                out["referenced_files"] = referenced
-            if unreadable:
-                out["unreadable_files"] = unreadable
-            return out
-
-        results = await bulk.fan_out(courses, brief, concurrency=3)
-        return [r for r in results if r is not None]
+        except BadArgument as exc:
+            return [{"error": str(exc)}]
 
     @mcp.tool(annotations=READ_ONLY)
     async def canvas_get(
@@ -654,9 +362,7 @@ def build_server(
             limit: Max records when paginating.
         """
         try:
-            if paginate:
-                return await _paginate(path, params, limit=limit)
-            return await _get(path, params)
+            return await canvas.get(path, params, paginate=paginate, limit=limit)
         except CanvasError as exc:
             # Surface as data: a bad path is a normal answer, not a transport failure.
             return {"error": str(exc)}
