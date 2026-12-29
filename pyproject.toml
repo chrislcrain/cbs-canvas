@@ -4,15 +4,21 @@ version = "0.1.0"
 description = "Read-only MCP server for Canvas LMS, set up for Columbia CourseWorks"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "fastmcp>=3.4,<4",
-    "httpx>=0.27",
+# The client alone needs only httpx, so a program that imports it does not inherit the
+# server's dependencies. `uv sync` in this repo installs everything (default-groups).
+dependencies = ["httpx>=0.27"]
+
+[project.optional-dependencies]
+# Reading what is inside a file: PDF, Word and Excel text, and PDF pages as images.
+files = [
     "openpyxl>=3.1.5",
-    "pillow>=13.0",
-    "pypdf>=7.4",
+    "pillow>=12.3",
+    "pypdf>=6.16",
     "pypdfium2>=5.13",
     "python-docx>=1.2",
 ]
+# The MCP server (`build_server`, `python -m cbs_canvas`).
+mcp = ["cbs-canvas[files]", "fastmcp>=3.4,<4"]
 
 [project.scripts]
 cbs-canvas = "cbs_canvas.__main__:main"
@@ -20,6 +26,11 @@ cbs = "cbs_canvas.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]
+# This checkout runs the server, so it installs the `mcp` extra by default.
+server = ["cbs-canvas[mcp]"]
+
+[tool.uv]
+default-groups = ["dev", "server"]
 
 [build-system]
 requires = ["hatchling"]
